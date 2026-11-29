@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.2"
+APP_VERSION = "5.3.3"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -11875,6 +11875,16 @@ class CCTVToolkitApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _banner_cam_line(self, cam, list_model=''):
+        """v5.3.3 — '#6 COF.01.077 - Bosch FLEXIDOME ...' for the PLUG IN banner.
+        Model = the list's model, else the last model programmed this run (one
+        brand per run), else left out."""
+        num = str((cam or {}).get('number') or '').strip()
+        name = (cam or {}).get('name', '?')
+        model = (list_model or '').strip() or (getattr(self, '_wiz_last_model', '') or '').strip()
+        line = (f"#{num} " if num else '') + name
+        return line + (f" - {model}" if model else '')
+
     def _selected_cameras(self):
         """Camera dicts for the selected Camera List rows (row iid = list index)."""
         cameras = self.camera_data.get_all()
@@ -14283,6 +14293,14 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.3": (
+            "What's new in v5.3.3",
+            [
+                "\u2022 The PLUG IN CAMERA screen shows the camera's number and model, e.g. 'Plug in: #6 COF.01.077 - Bosch ...'.",
+                "\u2022 When your list has no model, it shows the model of the last camera programmed in this run.",
+                "\u2022 The green DONE screen shows the camera's number and model too.",
+            ],
+        ),
         "5.3.2": (
             "What's new in v5.3.2",
             [
@@ -16068,6 +16086,7 @@ https://buymeacoffee.com/thelostping""")
         self._setup_goto(len(self._setup_steps_meta) - 1)
         self._brand_verdicts = {}  # fresh per run (see _wrong_brand)
         self._preflight_clean_cams = []
+        self._wiz_last_model = ''  # v5.3.3 — banner model fallback (see _banner_cam_line)
         self.cancel_flag = False
         self.enable_cancel(True)
         self.status_enable_cancel(True)
@@ -16420,15 +16439,22 @@ https://buymeacoffee.com/thelostping""")
                     # looks away during programming doesn't return to find
                     # only "PLUG IN CAMERA" with no signal that the previous
                     # one finished. 60pt + 5s hold per ask.
+                    # v5.3.3 — remember what this brand's cameras really are, so the
+                    # next PLUG IN line can show a model when the list has none.
+                    if actual_model:
+                        self._wiz_last_model = actual_model
+                    _num = str(cam.get('number') or '').strip()
+                    _title = f'✓  #{_num}  {cam_name}  DONE' if _num else f'✓  {cam_name}  DONE'
+                    _mdl = actual_model or expected_model or ''
+                    _mdl = f'{_mdl} · ' if _mdl else ''
                     if ui:
-                        _ui(self.status_set_banner_big,
-                            f'✓  {cam_name}  DONE',
-                            f'  ({ok_n} OK / {fail_n} fail) — plug in next camera  ',
+                        _ui(self.status_set_banner_big, _title,
+                            f'  {_mdl}({ok_n} OK / {fail_n} fail) — plug in next camera  ',
                             '#4CAF50')
                     else:
                         done_n, _f, _i = _sl_counts()
-                        _ui(self.status_set_banner_big, f'✓  {cam_name}  DONE',
-                            f'  {done_n} done · {len(remaining)} remaining  ', '#4CAF50')
+                        _ui(self.status_set_banner_big, _title,
+                            f'  {_mdl}{done_n} done · {len(remaining)} remaining  ', '#4CAF50')
 
             def _sl_submit(ctx):
                 """Hand a programmed camera to the background pool; wait when the
@@ -16547,7 +16573,7 @@ https://buymeacoffee.com/thelostping""")
                         # Real new slot — bump counter, print banner + log header.
                         programmed_count += 1
                         _ui(self.status_set_banner, 'PLUG IN CAMERA',
-                            f"Plug in: {next_name}" + (f"  ({next_model})" if next_model else ''),
+                            "Plug in: " + self._banner_cam_line(next_cam, next_model),
                             '#FF9800')
                         _ui(self.status_set_camera, next_name,
                             f"{programmed_count - 1} of {len(cameras)} done · {len(remaining)} remaining")
