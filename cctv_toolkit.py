@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.6"
+APP_VERSION = "5.3.7"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -8617,7 +8617,13 @@ class CCTVToolkitApp:
         if idx == len(self._setup_steps_meta) - 1:
             self._setup_next_btn.pack_forget()
         else:
-            self._setup_next_btn.configure(state='normal', text='Next →')
+            # v5.3.7 — Operations: no walking past it. Next stays off until an
+            # operation is picked (Brian 11/29: 'shouldn't allow NEXT until I
+            # choose a setting').
+            if self._setup_steps_meta[idx][1] == 'Operations':
+                self._setup_next_btn.configure(state='disabled', text='Pick one first ↑')
+            else:
+                self._setup_next_btn.configure(state='normal', text='Next →')
             if not self._setup_next_btn.winfo_manager():
                 self._setup_next_btn.pack(side=tk.RIGHT, before=self._setup_progress_lbl)
         # Render body. Park the shared status view on its own tab first —
@@ -9054,6 +9060,9 @@ class CCTVToolkitApp:
         body = self._make_scrollable_frame(body)
         ttk.Label(body, text="What do you want to do with these cameras?",
                   font=('Helvetica', 12, 'bold')).pack(anchor='w', pady=(10, 8))
+        # v5.3.7 — Next is locked on this step until an operation is picked.
+        ttk.Label(body, text="Pick what to do first — Next unlocks once you choose an operation below.",
+                  foreground='#E65100', font=('Helvetica', 10, 'bold')).pack(anchor='w', pady=(0, 6))
         ttk.Label(body,
             text="Pick the operation. Each one runs against the camera list you loaded in Step 4. Configure passwords first if you need to (top button).",
             foreground='gray', font=('Helvetica', 9), wraplength=900, justify=tk.LEFT).pack(anchor='w', pady=(0, 10))
@@ -9082,10 +9091,17 @@ class CCTVToolkitApp:
                 enabled = bool(cmd)
                 bg = '#E8F5E9' if enabled else '#EEEEEE'
                 fg = '#1B5E20' if enabled else '#999999'
+                def _picked(c=cmd):
+                    # v5.3.7 — picking an operation is what unlocks Next.
+                    try:
+                        self._setup_next_btn.configure(state='normal', text='Next →')
+                    except Exception:
+                        pass
+                    c()
                 btn = tk.Button(row, text=label, anchor='w', width=28,
                                 font=('Helvetica', 10, 'bold'), bg=bg, fg=fg,
                                 relief=tk.RAISED, padx=10, pady=6, cursor='hand2',
-                                command=cmd if enabled else (lambda: None))
+                                command=_picked if enabled else (lambda: None))
                 btn.pack(side=tk.LEFT)
                 if not enabled:
                     btn.configure(state='disabled')
@@ -14468,6 +14484,12 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.7": (
+            "What's new in v5.3.7",
+            [
+                "\u2022 Step 5 (Operations): Next stays off until you pick what to do, like Program New Cameras. No more walking past it by accident.",
+            ],
+        ),
         "5.3.6": (
             "What's new in v5.3.6",
             [
