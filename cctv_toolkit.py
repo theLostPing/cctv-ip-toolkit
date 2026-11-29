@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.5"
+APP_VERSION = "5.3.6"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -724,6 +724,17 @@ DEFAULT_FIND_ANYWHERE_SUBNETS = (
 # Kept only as a last-resort default; every live caller now passes the active
 # protocol's MAC_OUIS instead, so a Bosch/Hanwha job harvests its own vendor.
 AXIS_OUI_PREFIXES = ('B8-A4-4F', '00-40-8C', 'AC-CC-8E', 'E8-27-25')
+
+
+def _placeholder_model(model):
+    """v5.3.6 — True for 'models' that are really discovery placeholders:
+    blank, '?', '(Auth Required)', 'Bosch Camera (needs initial password)',
+    'Bosch Camera (f000b643)' (a hardware id) or plain 'Bosch Camera'."""
+    m = (model or '').strip()
+    if not m or m in ('?', '(Auth Required)', 'Unknown', '(any)', 'Bosch Camera'):
+        return True
+    low = m.lower()
+    return 'needs initial password' in low or low.startswith('bosch camera (')
 
 
 def _normalize_mac(mac):
@@ -1705,8 +1716,11 @@ class BoschRCP:
         return False
 
     @staticmethod
-    def get_device_info(ip, timeout=3):
+    def get_device_info(ip, timeout=3, password=None):
         """Get Bosch camera model/firmware/hardware from /config.js.
+        v5.3.6 — once a camera has a password, config.js answers 401 to an
+        anonymous read, so pass the password to get the real model (CTN, e.g.
+        'FLEXIDOME IP indoor 8000i') instead of the RCP placeholder.
         Returns dict with 'model', 'firmware', 'hardware' or None.
         Older Bosch cameras may not have CTN (model) but will have HI/SW/Unit.
 
@@ -1714,7 +1728,8 @@ class BoschRCP:
         factory-fresh or HTTPS-only camera still identifies as a Bosch."""
         info = {}
         try:
-            r = requests.get(f'http://{ip}/config.js', timeout=timeout)
+            _kw = {'auth': HTTPDigestAuth(BOSCH_DEFAULT_USER, password)} if password else {}
+            r = requests.get(f'http://{ip}/config.js', timeout=timeout, **_kw)
             if r.status_code != 200:
                 return BoschRCP._info_from_rcp(ip, timeout)
 
@@ -3258,6 +3273,7 @@ class BoschProtocol(CameraProtocol):
         best frame we got."""
         deadline = time.time() + max(0, settle_s)
         best, best_mean = None, -1.0
+        self.last_image_attempts = []
         while True:
             img = self._get_image_once(ip, username, password)
             if img:
@@ -3280,22 +3296,34 @@ class BoschProtocol(CameraProtocol):
         # JpegSize=M is "medium" — about 640x480 in most camera configs.
         # Bandwidth-friendly for the discovery wizard. Caller can re-pull L
         # if they want something better for the report.
-        try:
-            r = requests.get(f'http://{ip}/snap.jpg?JpegSize=M',
-                             auth=HTTPDigestAuth(username, password), timeout=TIMEOUT)
-            # >1000 byte check — some cams return a 200 with a tiny stub image
-            # ("no signal" placeholder) when the encoder isn't ready yet.
-            # Real snapshots are always over a kilobyte.
-            if r.status_code == 200 and len(r.content) > 1000:
-                return r.content
-        except:
-            pass
-        try:
-            r = requests.get(f'http://{ip}/snap.jpg?JpegSize=M', timeout=TIMEOUT)
-            if r.status_code == 200 and len(r.content) > 1000:
-                return r.content
-        except:
-            pass
+        # v5.3.6 — every attempt is recorded in self.last_image_attempts (URL,
+        # auth, HTTP code, bytes, brightness) and the wizard logs them: CMH63
+        # cameras showed no image with not one line in the log about why.
+        # HTTPS + Basic added: it is what a just-booted camera answered.
+        # >1000 byte check — some cams return a 200 with a tiny stub image
+        # ("no signal" placeholder) when the encoder isn't ready yet.
+        attempts = [
+            ('http', 'digest', lambda: requests.get(f'http://{ip}/snap.jpg?JpegSize=M',
+                auth=HTTPDigestAuth(username, password), timeout=TIMEOUT)),
+            ('https', 'basic', lambda: requests.get(f'https://{ip}/snap.jpg?JpegSize=M',
+                auth=HTTPBasicAuth(username, password), timeout=TIMEOUT, verify=False)),
+            ('http', 'none', lambda: requests.get(f'http://{ip}/snap.jpg?JpegSize=M', timeout=TIMEOUT)),
+        ]
+        log = getattr(self, 'last_image_attempts', None)
+        if log is None:
+            log = self.last_image_attempts = []
+        for scheme, auth, call in attempts:
+            try:
+                r = call()
+                n = len(r.content or b'')
+                mean = self._jpeg_mean(r.content) if (r.status_code == 200 and n > 1000) else None
+                log.append(f"{scheme}://{ip}/snap.jpg?JpegSize=M auth={auth} user={username!r} -> "
+                           f"HTTP {r.status_code}, {n} bytes"
+                           + (f", mean {mean:.0f}" if mean is not None else ''))
+                if r.status_code == 200 and n > 1000:
+                    return r.content
+            except Exception as e:
+                log.append(f"{scheme}://{ip}/snap.jpg?JpegSize=M auth={auth} -> {e.__class__.__name__}")
         return None
 
     def test_password(self, ip, username, password):
@@ -11610,7 +11638,8 @@ class CCTVToolkitApp:
             log_dir.mkdir(parents=True, exist_ok=True)
             path = log_dir / f'wizard_run_{ts}.log'
             self._wizard_run_log_fh = open(path, 'w', encoding='utf-8', buffering=1)
-            self._wizard_run_log_fh.write(f"=== Wizard run started {_dt.now().isoformat()} ===\n")
+            self._wizard_run_log_fh.write(f"=== Wizard run started {_dt.now().isoformat()} "
+                                          f"(CCTV IP Toolkit {getattr(self, '_title_version', APP_VERSION)}) ===\n")
             self._wizard_run_log_fh.flush()
             return str(path)
         except Exception:
@@ -11640,8 +11669,20 @@ class CCTVToolkitApp:
             img.thumbnail((280, 200), Image.Resampling.LANCZOS)
             self._status_preview_image = ImageTk.PhotoImage(img)
             self._status_preview_label.config(image=self._status_preview_image, text='')
-        except Exception:
+        except Exception as e:
             self._status_preview_label.config(image='', text='(preview error)')
+            try:
+                self.log(f"  Camera Preview could not draw the picture: {e!r}")
+            except Exception:
+                pass
+
+    def _status_preview_text(self, text):
+        """v5.3.6 — say in the preview box why there is no picture."""
+        try:
+            self._status_preview_image = None
+            self._status_preview_label.config(image='', text=text)
+        except Exception:
+            pass
 
     def status_enable_cancel(self, enable):
         self._status_cancel_btn.config(state='normal' if enable else 'disabled')
@@ -11818,7 +11859,7 @@ class CCTVToolkitApp:
         num = str(cam.get('number') or '').strip() or str(row_index + 1)
         ip = (cam.get('new_ip') or cam.get('ip') or '').strip()
         model = (cam.get('model') or '').strip()
-        if model in ('?', '(Auth Required)', 'Unknown'):
+        if _placeholder_model(model):
             model = ''
         lines = [f"#{num}"]
         if ip:
@@ -11999,13 +12040,23 @@ class CCTVToolkitApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @staticmethod
+    def _cam_tag(cam):
+        """v5.3.6 — how the UI and log name a camera: '#15 C1.02.092'."""
+        num = str((cam or {}).get('number') or '').strip()
+        name = (cam or {}).get('name', '?')
+        return f"#{num} {name}" if num else name
+
     def _banner_cam_line(self, cam, list_model=''):
         """v5.3.3 — '#6 COF.01.077 - Bosch FLEXIDOME ...' for the PLUG IN banner.
         Model = the list's model, else the last model programmed this run (one
         brand per run), else left out."""
         num = str((cam or {}).get('number') or '').strip()
         name = (cam or {}).get('name', '?')
-        model = (list_model or '').strip() or (getattr(self, '_wiz_last_model', '') or '').strip()
+        model = (list_model or '').strip()
+        if _placeholder_model(model):
+            model = ''
+        model = model or (getattr(self, '_wiz_last_model', '') or '').strip()
         line = (f"#{num} " if num else '') + name
         return line + (f" - {model}" if model else '')
 
@@ -14417,6 +14468,15 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.6": (
+            "What's new in v5.3.6",
+            [
+                "\u2022 The camera's install number shows everywhere it names a camera: the big heading, PROGRAMMING, DONE, the unplug line and the log ('#15 C1.02.092').",
+                "\u2022 The log says 'Waiting for camera #15 C1.02.092 (14 of 16 this run)', not a run counter that looked one off.",
+                "\u2022 The DONE screen reads 'Just programmed #15 C1.02.092 - FLEXIDOME IP indoor 8000i - 10.206.195.16'.",
+                "\u2022 Fixed: Bosch cameras now get their real model (e.g. FLEXIDOME IP indoor 8000i) on screen, in programmed_cameras.csv and on labels, not 'needs initial password'.",
+            ],
+        ),
         "5.3.5": (
             "What's new in v5.3.5",
             [
@@ -16324,6 +16384,7 @@ https://buymeacoffee.com/thelostping""")
                 actual_firmware = ctx['actual_firmware']
                 programmed_count = ctx['programmed_count']
                 tag = '' if ui else f'[{cam_name}] '
+                cam_tag = self._cam_tag(cam)  # v5.3.6 — '#15 C1.02.092' everywhere
 
                 def slog(m):
                     self.status_log(tag + m)
@@ -16338,7 +16399,7 @@ https://buymeacoffee.com/thelostping""")
                 # as the reliable backup (works on all brands).
                 ustep('verify_online', 'active')
                 camera_reachable = False
-                slog(f"Waiting for camera at {static_ip}...")
+                slog(f"Waiting for {cam_tag} at {static_ip}...")
                 time.sleep(3)
                 # v5.2.1 — real seconds. This counted LOOPS as seconds, and each
                 # loop is a ping timeout + an HTTP probe + a sleep, so "60s" took
@@ -16438,13 +16499,51 @@ https://buymeacoffee.com/thelostping""")
                         slog(f"MAC (from ARP): {pinned_mac}")
                         serial = mac_clean
 
+                # v5.3.6 — a factory-fresh Bosch reports 'Bosch Camera (needs
+                # initial password)' at discovery. That is not a model; it went
+                # into programmed_cameras.csv for every CMH63 camera. Now that
+                # the password is set, read the real one.
+                if camera_reachable and _placeholder_model(actual_model) \
+                        and getattr(self.protocol, 'BRAND_KEY', '') == 'bosch':
+                    try:
+                        _di = BoschRCP.get_device_info(static_ip, timeout=4, password=password) or {}
+                        if _di.get('model') and not _placeholder_model(_di['model']):
+                            actual_model = _di['model']
+                            slog(f"Model: {actual_model}")
+                    except Exception:
+                        pass
+                if _placeholder_model(cam.get('model')) and actual_model and not _placeholder_model(actual_model):
+                    cam['model'] = actual_model
                 if actual_model and not expected_model:
                     cam['model'] = actual_model
 
                 if camera_reachable:
-                    img = self.protocol.get_image(static_ip, username, password)
-                    if img and ui:
-                        _ui(self.status_set_preview, img)
+                    ustep('capture', 'active', 'picture…')
+                    _t_img = time.time()
+                    try:
+                        img = self.protocol.get_image(static_ip, username, password)
+                    except Exception as _ie:
+                        img = None
+                        slog(f"  Image: error {_ie!r}")
+                    for _a in (getattr(self.protocol, 'last_image_attempts', None) or [])[-6:]:
+                        slog(f"  Image try: {_a}")
+                    if img:
+                        _sz = ''
+                        try:
+                            _im = Image.open(BytesIO(img))
+                            _sz = f"{_im.size[0]}x{_im.size[1]}"
+                        except Exception:
+                            pass
+                        _mn = self.protocol._jpeg_mean(img) if hasattr(self.protocol, '_jpeg_mean') else None
+                        slog(f"  Image: {len(img)} bytes {_sz}"
+                             + (f", mean brightness {_mn:.0f}" if _mn is not None else '')
+                             + f" after {time.time() - _t_img:.0f}s — shown in Camera Preview")
+                        if ui:
+                            _ui(self.status_set_preview, img)
+                    else:
+                        slog(f"  Image: NONE after {time.time() - _t_img:.0f}s (see the tries above)")
+                        if ui:
+                            _ui(self._status_preview_text, f"No picture from {cam_tag}\n(see the log)")
                     # Retry firmware with auth if we didn't get it before
                     if actual_firmware == 'UNKNOWN':
                         try:
@@ -16551,19 +16650,19 @@ https://buymeacoffee.com/thelostping""")
                         self._mark_cam_failed(cam, ', '.join(errors))
                         total_fail += 1
                         ok_n, fail_n = total_ok, total_fail
-                    slog(f"\n*** {cam_name} FAILED: {', '.join(errors)} ***")
+                    slog(f"\n*** {cam_tag} FAILED: {', '.join(errors)} ***")
                     if ui:
                         _ui(self.status_set_banner, f'FAILED  ({ok_n} OK / {fail_n} fail)',
-                            f"{cam_name} failed — plug in next camera", '#F44336')
+                            f"{cam_tag} failed — plug in next camera", '#F44336')
                 elif errors:
                     with _fin_lock:
                         self._mark_cam_failed(cam, ', '.join(errors))
                         total_fail += 1
                         ok_n, fail_n = total_ok, total_fail
-                    slog(f"\n*** {cam_name} PARTIAL FAIL: {', '.join(errors)} ***")
+                    slog(f"\n*** {cam_tag} PARTIAL FAIL: {', '.join(errors)} ***")
                     if ui:
                         _ui(self.status_set_banner, f'PARTIAL  ({ok_n} OK / {fail_n} fail)',
-                            f"{cam_name} had errors — plug in next camera", '#FF9800')
+                            f"{cam_tag} had errors — plug in next camera", '#FF9800')
                 else:
                     with _fin_lock:
                         try:
@@ -16573,7 +16672,7 @@ https://buymeacoffee.com/thelostping""")
                             pass
                         total_ok += 1
                         ok_n, fail_n = total_ok, total_fail
-                    slog(f"\n*** {cam_name} COMPLETE ***")
+                    slog(f"\n*** {cam_tag} COMPLETE ***")
                     # v4.5.1-beta2: extra-large + long-hold success callout —
                     # Brian asked for bigger/longer 'success' so a tech who
                     # looks away during programming doesn't return to find
@@ -16581,20 +16680,21 @@ https://buymeacoffee.com/thelostping""")
                     # one finished. 60pt + 5s hold per ask.
                     # v5.3.3 — remember what this brand's cameras really are, so the
                     # next PLUG IN line can show a model when the list has none.
-                    if actual_model:
+                    if actual_model and not _placeholder_model(actual_model):
                         self._wiz_last_model = actual_model
                     # v5.3.5 — auto DYMO label, from the model read off THIS camera.
                     try:
                         self._dymo_auto_enqueue(cam, static_ip, actual_model or expected_model or '')
                     except Exception as _de:
                         slog(f"  DYMO auto-print skipped: {_de}")
-                    _num = str(cam.get('number') or '').strip()
-                    _title = f'✓  #{_num}  {cam_name}  DONE' if _num else f'✓  {cam_name}  DONE'
-                    _mdl = actual_model or expected_model or ''
+                    _title = f'✓  {cam_tag}  DONE'
+                    _mdl = actual_model if not _placeholder_model(actual_model) else (
+                        expected_model if not _placeholder_model(expected_model) else '')
+                    _just = f"Just programmed {cam_tag}" + (f" - {_mdl}" if _mdl else '') + f" - {static_ip}"
                     _mdl = f'{_mdl} · ' if _mdl else ''
                     if ui:
                         _ui(self.status_set_banner_big, _title,
-                            f'  {_mdl}({ok_n} OK / {fail_n} fail) — plug in next camera  ',
+                            f'  {_just}  ·  ({ok_n} OK / {fail_n} fail) — plug in next camera  ',
                             '#4CAF50')
                     else:
                         done_n, _f, _i = _sl_counts()
@@ -16720,12 +16820,15 @@ https://buymeacoffee.com/thelostping""")
                         _ui(self.status_set_banner, 'PLUG IN CAMERA',
                             "Plug in: " + self._banner_cam_line(next_cam, next_model),
                             '#FF9800')
-                        _ui(self.status_set_camera, next_name,
+                        _ui(self.status_set_camera, self._cam_tag(next_cam),
                             f"{programmed_count - 1} of {len(cameras)} done · {len(remaining)} remaining")
                         _ui(self.status_reset_steps, used_steps)
                         _ui(self.status_set_step, 'discover', 'active')
                         self.status_log(f"\n{'=' * 50}")
-                        self.status_log(f"Waiting for camera {programmed_count}: {next_name}")
+                        # v5.3.6 — the INSTALL number, not the run counter (the
+                        # counter read as 'camera 9' for install #10 = 'off by one').
+                        self.status_log(f"Waiting for camera {self._cam_tag(next_cam)}  "
+                                        f"({programmed_count} of {len(cameras)} this run)")
                         self.status_log(f"{'=' * 50}")
                         last_announced_name = next_name
                     else:
@@ -17297,11 +17400,11 @@ https://buymeacoffee.com/thelostping""")
                         f"(#{next_cam.get('number','?')})"
                         + (f" — switch {next_cam.get('switch')} port {next_cam.get('port')}" if next_cam.get('port') else '')
                         + " — programming")
-                    _ui(self.status_set_camera, next_name,
+                    _ui(self.status_set_camera, self._cam_tag(next_cam),
                         f"{programmed_count - 1} of {len(cameras)} done · {len(remaining)} remaining")
 
                 _ui(self.status_set_banner, 'PROGRAMMING…',
-                    f"{next_name}  →  working on it", '#2196F3')
+                    f"{self._cam_tag(next_cam)}  →  working on it", '#2196F3')
 
                 # ---- Factory-default-before-program (v4.3 reuse-camera workflow) ----
                 # Operator opted to wipe the camera before applying the new
@@ -17730,9 +17833,9 @@ https://buymeacoffee.com/thelostping""")
                 cidr = self.subnet_to_cidr(subnet)
                 errors = []
 
-                _ui(self.status_set_camera, cam_name,
+                _ui(self.status_set_camera, self._cam_tag(cam),
                     f"Programming → {static_ip}  ({programmed_count} of {len(cameras)})")
-                self.status_log(f"\nAssigned to: {cam_name} → {static_ip}")
+                self.status_log(f"\nAssigned to: {self._cam_tag(cam)} → {static_ip}")
                 self.status_log(f"Programming from: {camera_ip}" + (" [link-local]" if camera_ip.startswith('169.254.') else ""))
 
                 # ---- Build steps and split ----
@@ -18038,7 +18141,7 @@ https://buymeacoffee.com/thelostping""")
                     ping_target = static_ip
                     if ping_target and self.ping_camera(ping_target, timeout_ms=800):
                         self.status_log(
-                            f"  Holding ✓ {cam_name} DONE banner until you unplug the camera…")
+                            f"  Holding ✓ {self._cam_tag(cam)} DONE banner until you unplug the camera…")
                         miss_streak = 0
                         wait_start = time.time()
                         last_heartbeat = wait_start
