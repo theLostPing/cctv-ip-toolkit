@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.1"
+APP_VERSION = "5.3.2"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -11742,10 +11742,11 @@ class CCTVToolkitApp:
         if not sel:
             return
         cameras = self.camera_data.get_all()
-        names = {self.camera_tree.item(iid)['values'][0] for iid in sel}
+        # v5.3.2 — by row, not by name: two real cameras can share a name
+        # (CMH63 C1.02.135 is both #11 and #26) and the name match hit both.
         count = 0
-        for cam in cameras:
-            if cam.get('name') in names and (cam.get('processed') or cam.get('status') == 'failed'):
+        for cam in self._selected_cameras():
+            if cam.get('processed') or cam.get('status') == 'failed':
                 cam['processed'] = False
                 cam.pop('status', None)
                 cam.pop('fail_reason', None)
@@ -11874,6 +11875,33 @@ class CCTVToolkitApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _selected_cameras(self):
+        """Camera dicts for the selected Camera List rows (row iid = list index)."""
+        cameras = self.camera_data.get_all()
+        out = []
+        for iid in self.camera_tree.selection():
+            try:
+                out.append(cameras[int(iid)])
+            except (ValueError, IndexError):
+                continue
+        return out
+
+    def mark_done_selected(self):
+        """v5.3.2 — mark selected rows Done by hand: a camera programmed some
+        other way (by hand, or a run that was cancelled after it finished) no
+        longer has to be deleted from the list to keep the wizard off it."""
+        cams = [c for c in self._selected_cameras() if not c.get('processed')]
+        if not cams:
+            messagebox.showinfo("Nothing to Mark", "Selected rows are already Done.")
+            return
+        for cam in cams:
+            cam['processed'] = True
+            cam['status'] = 'done'
+            cam.pop('fail_reason', None)
+        self.camera_data.save()
+        self.refresh_camera_list()
+        self.log(f"Marked {len(cams)} camera(s) Done by hand: " + ', '.join(c.get('name', '?') for c in cams))
+
     def _on_camera_right_click(self, event):
         """Context menu on Camera List rows: Edit, Reset Status, Factory Default, Delete."""
         iid = self.camera_tree.identify_row(event.y)
@@ -11888,7 +11916,9 @@ class CCTVToolkitApp:
             menu.add_command(label="Edit..." if single else f"Edit selected ({len(sel)})...",
                              command=self.edit_camera,
                              state='normal' if single else 'disabled')
-            menu.add_command(label="Reset status (selected)",
+            menu.add_command(label="Mark done" if single else f"Mark done ({len(sel)})",
+                             command=self.mark_done_selected)
+            menu.add_command(label="Mark not done" if single else f"Mark not done ({len(sel)})",
                              command=self.reset_status_selected)
             menu.add_separator()
             menu.add_command(label="Print DYMO label" if single else f"Print DYMO labels ({len(sel)})...",
@@ -14253,6 +14283,13 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.2": (
+            "What's new in v5.3.2",
+            [
+                "\u2022 Right-click cameras in the Camera List \u2192 Mark done / Mark not done. No more deleting a camera you programmed another way.",
+                "\u2022 Fixed: Mark not done on one of two cameras with the same name no longer changes both.",
+            ],
+        ),
         "5.3.1": (
             "What's new in v5.3.1",
             [
