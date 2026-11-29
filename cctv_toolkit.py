@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.0"
+APP_VERSION = "5.3.1"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -360,6 +360,8 @@ DEFAULT_SETTINGS = {
         'sl_parallel_verify': '4',
         'sl_idle_exit_s': '240',
         'sl_max_logins': '5',
+        # v5.3.1 — DYMO label print server (Projects/dymo-label-server on Boss)
+        'dymo_server': 'http://127.0.0.1:8099',
     },
     'warnings': {
         'show_incomplete_camera_warning': 'true',
@@ -3286,6 +3288,16 @@ class BoschProtocol(CameraProtocol):
                     ok = False
         return ok
 
+    def is_factory_state(self, ip, existing_pwd=None):
+        """v5.3.1 — a Bosch still asking for its first password IS factory
+        state. Without this the wizard's 'factory default first' option
+        'reset' a brand-new camera, waited for it to go offline (it never
+        did), bailed the slot at 120 s and then waited forever (2026-11-29)."""
+        try:
+            return bool(BoschRCP.needs_initial_password(ip))
+        except Exception:
+            return False
+
     def factory_reset(self, ip, password):
         # Two paths. RCP factory_reset first — it's the documented one and
         # respects the 'preserve network' flag if the camera supports it
@@ -3305,6 +3317,11 @@ class BoschProtocol(CameraProtocol):
         try:
             r = requests.get(f'http://{ip}/reset', timeout=5,
                              auth=HTTPDigestAuth(BOSCH_DEFAULT_USER, password))
+            # v5.3.1 — a factory-fresh camera answers EVERY page with its
+            # set-password page (HTTP 200). That is not a reset, and it was
+            # logged as "Reset issued" on a camera we could not even log into.
+            if 'setpwd' in (r.url or '').lower() or 'setpwd' in (r.text or '').lower()[:4000]:
+                return False
             if r.status_code == 200:
                 return True
             if r.status_code == 401:
@@ -4052,7 +4069,14 @@ class AxisL2Discovery:
                 ename = entry.get('name')
                 if iface_index is not None:
                     try:
-                        if int(entry.get('win_index') or -1) == int(iface_index):
+                        # v5.3.1 — scapy 2.5+ names the key 'index'; 'win_index'
+                        # is the old name. Reading only the old one meant the L2
+                        # sniff never found its NIC ("could not resolve scapy
+                        # iface") on every pass of every run.
+                        _ei = entry.get('win_index')
+                        if _ei is None:
+                            _ei = entry.get('index')
+                        if int(_ei if _ei is not None else -1) == int(iface_index):
                             return ename
                     except Exception:
                         pass
@@ -6261,14 +6285,26 @@ class ProgramWizardDialog(tk.Toplevel):
         # Password
         ttk.Label(f, text="Programming password:", font=('Helvetica', 11, 'bold')).pack(
             anchor='w', pady=(16, 4))
-        e1 = ttk.Entry(f, textvariable=self.password_var, show='•', width=40, font=('Helvetica', 11))
-        e1.pack(anchor='w', ipady=4)
+        # v5.3.1 — eye button to reveal / hide what was typed (Brian 11/29).
+        pwd_row = ttk.Frame(f)
+        pwd_row.pack(anchor='w')
+        e1 = ttk.Entry(pwd_row, textvariable=self.password_var, show='•', width=40, font=('Helvetica', 11))
+        e1.pack(side=tk.LEFT, ipady=4)
         self._pwd_entry = e1
 
         ttk.Label(f, text="Confirm password:", font=('Helvetica', 11, 'bold')).pack(
             anchor='w', pady=(12, 4))
         e2 = ttk.Entry(f, textvariable=self.password_confirm_var, show='•', width=40, font=('Helvetica', 11))
         e2.pack(anchor='w', ipady=4)
+
+        def _toggle_reveal(btn=None):
+            hidden = e1.cget('show') != ''
+            for e in (e1, e2):
+                e.config(show='' if hidden else '•')
+            eye_btn.config(text='🙈 Hide' if hidden else '👁 Show')
+        eye_btn = ttk.Button(pwd_row, text='👁 Show', width=8, command=_toggle_reveal)
+        eye_btn.pack(side=tk.LEFT, padx=(6, 0))
+        ToolTip(eye_btn, "Show or hide the password you typed")
 
         # Extra users yes/no — replaces the Step 3 checkbox from v4.x.
         # Disabled if no additional users are defined (operator must add
@@ -11722,6 +11758,122 @@ class CCTVToolkitApp:
         self.refresh_camera_list()
         self.log(f"Reset status on {count} selected camera(s) back to Ready")
 
+    # ------------------------------------------------------------------
+    # v5.3.1 — DYMO labels: install number, IP and model (no camera name)
+    # ------------------------------------------------------------------
+    def _dymo_server(self):
+        url = (self.settings.get('general', 'dymo_server') or '').strip() or 'http://127.0.0.1:8099'
+        return url.rstrip('/')
+
+    @staticmethod
+    def _dymo_label_text(cam, row_index):
+        num = str(cam.get('number') or '').strip() or str(row_index + 1)
+        ip = (cam.get('new_ip') or cam.get('ip') or '').strip()
+        model = (cam.get('model') or '').strip()
+        if model in ('?', '(Auth Required)', 'Unknown'):
+            model = ''
+        lines = [f"#{num}"]
+        if ip:
+            lines.append(ip)
+        if model:
+            lines.append(model)
+        return '\n'.join(lines)
+
+    @staticmethod
+    def _dymo_label_pt(text):
+        # Fixed size, not auto-fit (Brian 9/28: auto-fit was "that big"). 145 pt
+        # fits a 15-character line across a 30256 label; longer lines (a model
+        # name) shrink the whole label in proportion.
+        longest = max((len(l) for l in text.split('\n')), default=1)
+        return max(40, min(145, int(145 * 15 / max(longest, 1))))
+
+    def _dymo_idle(self, timeout_s=60):
+        """True once the label server reports no jobs in the Windows queue."""
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            try:
+                h = requests.get(self._dymo_server() + '/api/health', timeout=5).json()
+                if h.get('ok') and int(h.get('jobs') or 0) == 0:
+                    return True
+            except Exception:
+                return False
+            time.sleep(1)
+        return False
+
+    def _dymo_print_one(self, text):
+        body = {'text': text, 'auto': False, 'pt': self._dymo_label_pt(text), 'family': 'Arial',
+                'bold': True, 'line_spacing': 1.0, 'copies': 1}
+        r = requests.post(self._dymo_server() + '/api/print', json=body, timeout=30)
+        j = r.json() if r.content else {}
+        if not j.get('ok'):
+            raise RuntimeError(j.get('error') or f"HTTP {r.status_code}")
+
+    def print_dymo_labels_selected(self):
+        """Print one DYMO label per selected Camera List row: '#N / IP / model'.
+        A batch starts with ONE label; the rest go only after the operator says
+        it came out right, one at a time, each after the printer queue is empty
+        (a burst after a killed queue fed blank labels, 2026-09-28)."""
+        sel = list(self.camera_tree.selection())
+        if not sel:
+            return
+        cameras = self.camera_data.get_all()
+        rows = []
+        for iid in sorted(sel, key=lambda x: int(x) if str(x).isdigit() else 0):
+            try:
+                i = int(iid)
+                rows.append((cameras[i], self._dymo_label_text(cameras[i], i)))
+            except Exception:
+                continue
+        if not rows:
+            return
+        server = self._dymo_server()
+        try:
+            h = requests.get(server + '/api/health', timeout=5).json()
+            if not h.get('ok'):
+                raise RuntimeError(h.get('error') or 'printer not ready')
+        except Exception as e:
+            messagebox.showerror("DYMO label printer",
+                f"Can't reach the label printer at {server}.\n\n{e}\n\n"
+                "It runs on Boss (Dymo Label Server). On another PC, set dymo_server "
+                "in settings.ini to that server's address.")
+            return
+
+        def worker():
+            done, failed = 0, []
+            for k, (cam, text) in enumerate(rows):
+                if self.cancel_flag and k:
+                    break
+                if not self._dymo_idle():
+                    failed.append(text.split('\n')[0] + ' (printer busy)')
+                    break
+                try:
+                    self._dymo_print_one(text)
+                    done += 1
+                    self.log(f"DYMO label printed: {text.replace(chr(10), ' / ')}")
+                except Exception as e:
+                    failed.append(f"{text.split(chr(10))[0]} ({e})")
+                if k == 0 and len(rows) > 1:
+                    ans = [None]
+                    ev = threading.Event()
+                    def ask():
+                        ans[0] = messagebox.askyesno(
+                            "DYMO labels",
+                            f"First label printed ({rows[0][1].replace(chr(10), ' / ')}).\n\n"
+                            f"Did it come out right? Print the other {len(rows) - 1}?")
+                        ev.set()
+                    self.root.after(0, ask)
+                    ev.wait()
+                    if not ans[0]:
+                        break
+                time.sleep(1)
+            self._dymo_idle()
+            msg = f"{done} DYMO label(s) printed." + (
+                "\n\nNot printed:\n" + "\n".join(failed) if failed else "")
+            self.root.after(0, lambda: (messagebox.showwarning if failed else messagebox.showinfo)(
+                "DYMO labels", msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_camera_right_click(self, event):
         """Context menu on Camera List rows: Edit, Reset Status, Factory Default, Delete."""
         iid = self.camera_tree.identify_row(event.y)
@@ -11738,6 +11890,9 @@ class CCTVToolkitApp:
                              state='normal' if single else 'disabled')
             menu.add_command(label="Reset status (selected)",
                              command=self.reset_status_selected)
+            menu.add_separator()
+            menu.add_command(label="Print DYMO label" if single else f"Print DYMO labels ({len(sel)})...",
+                             command=self.print_dymo_labels_selected)
             menu.add_separator()
             menu.add_command(label="Factory default this camera...",
                              command=self.factory_default_camera,
@@ -14098,6 +14253,17 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.1": (
+            "What's new in v5.3.1",
+            [
+                "\u2022 Print DYMO labels: right-click cameras in the Camera List \u2192 Print DYMO label. Each label shows the camera's number, IP and model.",
+                "\u2022 Printing several labels starts with one, so you can check it before the rest print.",
+                "\u2022 The programming password has an eye button to show or hide what you typed.",
+                "\u2022 A camera that gets an address from any network's DHCP while the wizard waits is now found, not lost.",
+                "\u2022 Once a minute while waiting, the wizard also looks for a brand-new camera of the brand you're programming.",
+                "\u2022 Fixed: the quick network listen (L2 sniff) never started on newer installs.",
+            ],
+        ),
         "5.3.0": (
             "What's new in v5.3.0 — Switch Loading, hardened",
             [
@@ -15819,6 +15985,16 @@ https://buymeacoffee.com/thelostping""")
         # invisible. selected_iface comes from the session top bar (Setup
         # Step 2). None falls back to all-NICs behavior (legacy).
         wizard_iface_ip = (selected_iface or {}).get('ip') if selected_iface else None
+        # v5.3.1 — Auto-detect has no selected_iface, so every multicast probe
+        # (SSDP / mDNS) bound only to 169.254.100.1 and never to the NIC's real
+        # address (2026-11-29 run). Ask the NIC for its live address instead.
+        if not wizard_iface_ip:
+            try:
+                _wi = self._current_ipv4_for_index(self._get_interface_index())
+                if _wi and not _wi.startswith('169.254.'):
+                    wizard_iface_ip = _wi
+            except Exception:
+                pass
 
         # v5.1.0b6: discovery_ips is a LIST passed to AxisMDNSDiscovery /
         # AxisSSDPDiscovery so multicast group join happens on BOTH the
@@ -16353,7 +16529,47 @@ https://buymeacoffee.com/thelostping""")
                 # v4.4.8-beta9 — heartbeat so the operator sees the loop is alive.
                 _wait_start = time.time()
                 _last_heartbeat = _wait_start
+                # v5.3.1 — a camera can appear on ANY DHCP while we wait (a
+                # Bosch reset on the house LAN, 2026-11-29). DHCP snoop saw its
+                # MAC, the neighbour table still held the old lease, one ping
+                # failed and the MAC was dropped for good. Keep such MACs for
+                # 3 minutes and re-find them by sweeping; and once a minute look
+                # for any factory-fresh camera of this brand on reachable /24s.
+                _wl_iface_idx = (selected_iface or {}).get('index') or self._get_interface_index()
+                _pending_dhcp = {}
+                _last_pending_check = 0.0
+                _last_harvest = time.time()
                 while not self.cancel_flag:
+                    # v5.3.1 — DHCP-seen MAC re-found by sweep, then the periodic
+                    # fresh-camera harvest (see _sweep_find_mac / _harvest_fresh_camera).
+                    _now = time.time()
+                    if _pending_dhcp and _now - _last_pending_check >= 15:
+                        _last_pending_check = _now
+                        _hit = None
+                        for _pm, _pi in list(_pending_dhcp.items()):
+                            if _pm in seen_macs or _now - _pi['t'] > 180:
+                                _pending_dhcp.pop(_pm, None)
+                                continue
+                            _ip = self._sweep_find_mac(_pi['mac'], _pi.get('hint'), _wl_iface_idx)
+                            if (_ip and not self._wrong_brand(_pi['mac'], _ip)
+                                    and self.ping_camera(_ip, timeout_ms=1500)):
+                                _hit = (_ip, _pi['mac'])
+                                _pending_dhcp.pop(_pm, None)
+                                break
+                        if _hit:
+                            camera_ip, pinned_mac = _hit
+                            self.status_log(f"Camera (DHCP MAC re-found by sweep): {camera_ip}  MAC {pinned_mac}")
+                            break
+                    if not switch_loading_mode and _now - _last_harvest >= 60:
+                        _last_harvest = _now
+                        _hc = self._harvest_fresh_camera(_wl_iface_idx, seen_macs)
+                        _last_harvest = time.time()
+                        if _hc:
+                            camera_ip, pinned_mac = _hc['ip'], _hc['mac']
+                            self.status_log(
+                                f"Camera (factory-fresh {self.protocol.BRAND_NAME} found while waiting): "
+                                f"{camera_ip}  MAC {pinned_mac}")
+                            break
                     # v5.2.1 — a factory-clean camera the pre-flight sweep
                     # already found goes first (see _preflight_clean_cams).
                     _handoff = None
@@ -16541,11 +16757,17 @@ https://buymeacoffee.com/thelostping""")
                                     else:
                                         self.status_log(
                                             f"  Neighbor table has {dhcp_found_mac} at {neighbor_ip} "
-                                            f"but ping failed — falling through")
+                                            f"but ping failed — will re-find it by sweep for 3 min")
+                                        _pending_dhcp.setdefault(
+                                            _normalize_mac(dhcp_found_mac),
+                                            {'mac': dhcp_found_mac, 'hint': neighbor_ip, 't': time.time()})
                                 else:
                                     self.status_log(
                                         f"  [diag] still no neighbor entry for {dhcp_found_mac} after provoke — "
-                                        f"falling through to factory/mDNS/SSDP")
+                                        f"will re-find it by sweep for 3 min")
+                                    _pending_dhcp.setdefault(
+                                        _normalize_mac(dhcp_found_mac),
+                                        {'mac': dhcp_found_mac, 'hint': None, 't': time.time()})
                             except Exception as _e:
                                 self.status_log(f"  [diag] reverse-ARP error: {_e!r}")
 
@@ -17047,6 +17269,19 @@ https://buymeacoffee.com/thelostping""")
                         if not camera_ip:
                             self.status_log("  ✗ Camera didn't reappear within 120s — bailing this slot")
                             errors.append('factory_reset_no_return')
+                            # v5.3.1 — if it was a pre-flight handoff (or any
+                            # camera we know by MAC), its handoff entry is
+                            # already used up and nothing else would ever look
+                            # at it again. Put it back once so the wait loop
+                            # re-checks it where it was.
+                            _ra = getattr(self, '_handoff_readded', None)
+                            if _ra is None:
+                                _ra = self._handoff_readded = set()
+                            if target_mac_norm and target_mac_norm not in _ra and old_ip:
+                                _ra.add(target_mac_norm)
+                                self._preflight_clean_cams = list(getattr(self, '_preflight_clean_cams', None) or [])
+                                self._preflight_clean_cams.append({'ip': old_ip, 'mac': pinned_mac or ''})
+                                self.status_log(f"  ↻ Will look for {pinned_mac} at {old_ip} again")
                             continue
                         self.status_log(f"  ✓ Camera back at {camera_ip} (factory state)")
 
@@ -18555,6 +18790,103 @@ https://buymeacoffee.com/thelostping""")
         if not ident or ident == 'unknown':
             return None
         return f"{cam.get('number', str(programmed_count))}-{self.protocol.BRAND_KEY}-{ident}"
+
+    # ------------------------------------------------------------------
+    # v5.3.1 — find a camera that landed on some DHCP while the wizard waits
+    # ------------------------------------------------------------------
+    def _wait_sweep_subnets(self, iface_idx, hint_ip=None):
+        """/24 bases worth sweeping from here, without adding aliases: the
+        hint's /24, the programming NIC's own /24s, and every Find-Anywhere /24
+        this PC already has a route to."""
+        out = []
+        def _add(base):
+            if base and base not in out:
+                out.append(base)
+        if hint_ip and '.' in hint_ip and not hint_ip.startswith('169.254.'):
+            _add(hint_ip.rsplit('.', 1)[0])
+        try:
+            for a in (_iface_ipv4_state(iface_idx).get('addrs') or []):
+                if int(a.get('prefix_len') or 0) >= 16:
+                    _add(a['ip'].rsplit('.', 1)[0])
+        except Exception:
+            pass
+        for sn in DEFAULT_FIND_ANYWHERE_SUBNETS:
+            try:
+                if _have_route_to(f"{sn}.1"):
+                    _add(sn)
+            except Exception:
+                pass
+        return out
+
+    def _sweep_find_mac(self, mac, hint_ip, iface_idx):
+        """Where is this MAC now? Sweep the likely /24s (fills the ARP table)
+        and read the answer from it. Returns an IP or None."""
+        want = _normalize_mac(mac)
+        if not want:
+            return None
+        for sn in self._wait_sweep_subnets(iface_idx, hint_ip):
+            if self.cancel_flag:
+                return None
+            try:
+                _tcp_probe_sweep(sn)
+            except Exception:
+                continue
+            for e in _arp_table():
+                ip = e.get('ip', '')
+                if _normalize_mac(e.get('mac')) == want and ip.startswith(sn + '.'):
+                    return ip
+        return None
+
+    def _camera_is_factory_fresh(self, ip):
+        """Strictly factory state, never 'already has a password': a camera
+        found this way is programmed without asking, so a configured one must
+        never qualify."""
+        brand = getattr(self.protocol, 'BRAND_KEY', 'axis')
+        try:
+            if brand == 'bosch':
+                return bool(BoschRCP.needs_initial_password(ip))
+            if brand == 'axis':
+                r1 = requests.post(f"http://{ip}/axis-cgi/basicdeviceinfo.cgi",
+                                   json={"apiVersion": "1.0", "method": "getAllUnrestrictedProperties"},
+                                   timeout=4)
+                if r1.status_code != 200:
+                    return False
+                r2 = requests.get(f"http://{ip}/axis-cgi/pwdgrp.cgi", params={"action": "list"}, timeout=4)
+                return r2.status_code == 200
+        except Exception:
+            return False
+        return False
+
+    def _harvest_fresh_camera(self, iface_idx, seen_macs):
+        """Once a minute while waiting: a factory-fresh camera of this brand on
+        any reachable /24 that this run hasn't programmed and the list doesn't
+        mark done. Returns {'ip', 'mac'} or None."""
+        done = set()
+        try:
+            for c in self.camera_data.get_all():
+                if c.get('processed') and c.get('mac'):
+                    done.add(_normalize_mac(c['mac']))
+        except Exception:
+            pass
+        ouis = getattr(self.protocol, 'MAC_OUIS', None)
+        for sn in self._wait_sweep_subnets(iface_idx):
+            if self.cancel_flag:
+                return None
+            try:
+                _tcp_probe_sweep(sn)
+                matches = _arp_matches_in_subnet(sn, oui_bytes=ouis)
+            except Exception:
+                continue
+            for m in matches:
+                mk = _normalize_mac(m.get('mac'))
+                if not mk or mk in seen_macs or mk in done:
+                    continue
+                ip = m.get('ip', '')
+                if self._wrong_brand(m.get('mac', ''), ip):
+                    continue
+                if self._camera_is_factory_fresh(ip):
+                    return {'ip': ip, 'mac': (m.get('mac', '') or '').replace('-', ':')}
+        return None
 
     def _wrong_brand(self, mac, ip=''):
         """v5.2.1 — True when a device the wizard's wait loop just found is
