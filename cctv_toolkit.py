@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.3"
+APP_VERSION = "5.3.4"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -3237,7 +3237,39 @@ class BoschProtocol(CameraProtocol):
             return info['firmware']
         return 'UNKNOWN'
 
-    def get_image(self, ip, username, password):
+    @staticmethod
+    def _jpeg_mean(content):
+        """Mean brightness 0-255 of a JPEG, or None if PIL can't read it."""
+        if not HAS_PIL:
+            return None
+        try:
+            from PIL import ImageStat
+            return ImageStat.Stat(Image.open(BytesIO(content)).convert('L')).mean[0]
+        except Exception:
+            return None
+
+    def get_image(self, ip, username, password, settle_s=25):
+        """v5.3.4 — the wizard grabs the still ~2 s after the camera first
+        answers HTTP following its reboot, and a Bosch encoder serves BLACK
+        frames for a while after boot (2026-11-29: every CMH63 preview black,
+        the same request a few minutes later gave a normal picture). Keep
+        pulling until the frame isn't black, up to settle_s, then return the
+        best frame we got."""
+        deadline = time.time() + max(0, settle_s)
+        best, best_mean = None, -1.0
+        while True:
+            img = self._get_image_once(ip, username, password)
+            if img:
+                m = self._jpeg_mean(img)
+                if m is None or m >= 12:
+                    return img
+                if m > best_mean:
+                    best, best_mean = img, m
+            if time.time() >= deadline:
+                return best
+            time.sleep(2)
+
+    def _get_image_once(self, ip, username, password):
         # Two attempts: with auth, then without. Bosch snapshots are usually
         # auth-required but some firmware/SKU combos (notably the FLEXIDOME
         # IP starlight 7000 line at one point) shipped with snap.jpg open by
@@ -14293,6 +14325,12 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.4": (
+            "What's new in v5.3.4",
+            [
+                "\u2022 Fixed: the Bosch camera picture was black. The toolkit now waits for the camera to show a real picture after its restart (up to 25 seconds).",
+            ],
+        ),
         "5.3.3": (
             "What's new in v5.3.3",
             [
