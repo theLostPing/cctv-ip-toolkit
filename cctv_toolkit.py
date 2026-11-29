@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.7"
+APP_VERSION = "5.3.8"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -14484,6 +14484,14 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.8": (
+            "What's new in v5.3.8",
+            [
+                "\u2022 Fixed: Axis cameras on a network's DHCP no longer jump to a new address mid-programming. The name (hostname) is now set after the IP change.",
+                "\u2022 If a camera does move before its IP change, the toolkit finds it again by MAC and carries on.",
+                "\u2022 Fixed: a 'Setting hostname failed' that always appeared first and marked Axis cameras PARTIAL by mistake.",
+            ],
+        ),
         "5.3.7": (
             "What's new in v5.3.7",
             [
@@ -16539,6 +16547,31 @@ https://buymeacoffee.com/thelostping""")
                 if actual_model and not expected_model:
                     cam['model'] = actual_model
 
+                # v5.3.8 — Axis hostname, now that the camera is on its static IP.
+                _dh = cam.pop('_deferred_hostname', None)
+                if _dh and camera_reachable:
+                    ustep('hostname', 'active')
+                    slog(f"  Setting hostname: {_dh}")
+                    _hn_ok = False
+                    for _try in range(2):
+                        try:
+                            _hn_ok = bool(self.protocol.set_hostname(static_ip, password, _dh))
+                        except Exception:
+                            _hn_ok = False
+                        if _hn_ok:
+                            break
+                        time.sleep(3)
+                    if _hn_ok:
+                        slog("    ✓ Done.")
+                        cam['hostname'] = _dh
+                        ustep('hostname', 'ok', _dh)
+                    else:
+                        slog("    ✗ Hostname failed")
+                        errors.append('hostname')
+                        ustep('hostname', 'fail')
+                elif _dh:
+                    slog(f"  Hostname {_dh} not set — the camera isn't answering at {static_ip}")
+
                 if camera_reachable:
                     ustep('capture', 'active', 'picture…')
                     _t_img = time.time()
@@ -17870,6 +17903,12 @@ https://buymeacoffee.com/thelostping""")
                 network_steps = []
                 for desc, fn in steps:
                     desc_lower = desc.lower()
+                    # v5.3.8 — the protocol's own hostname step targets the NEW
+                    # static IP; filed under auth it ran before the IP change and
+                    # always failed ('✗ Setting hostname failed', a false PARTIAL
+                    # FAIL on CMH63 #18). The wizard sets the hostname itself (2b).
+                    if 'hostname' in desc_lower:
+                        continue
                     if any(kw in desc_lower for kw in network_keywords):
                         network_steps.append((desc, fn))
                     else:
@@ -18066,6 +18105,15 @@ https://buymeacoffee.com/thelostping""")
                     hostname = self._hostname_for(cam, camera_ip, pinned_mac, programmed_count)
                     if hostname is None:
                         self.status_log("  Hostname skipped — the camera hasn't given a serial or MAC yet (not writing 'unknown').")
+                    elif getattr(self.protocol, 'BRAND_KEY', '') == 'axis':
+                        # v5.3.8 — an Axis on DHCP renews its lease under the new
+                        # hostname and can land on a NEW address mid-program
+                        # (CMH63 #19: .61 -> .40), so the IP change went to the
+                        # old one and timed out. Set it once the camera is on its
+                        # static IP (in _finish).
+                        cam['_deferred_hostname'] = hostname
+                        self.status_log(f"  Hostname {hostname} will be set once the camera is on {cam['ip']}")
+                        _ui(self.status_set_step, 'hostname', 'pending', 'after IP change')
                     else:
                         self.status_log(f"  Setting hostname: {hostname}")
                         if self.protocol.set_hostname(camera_ip, password, hostname):
@@ -18087,6 +18135,35 @@ https://buymeacoffee.com/thelostping""")
                 # cancel; operator chose to bail. Camera may need factory reset.
                 _ui(self.status_set_step, 'network', 'active')
                 net_ok = True
+                # v5.3.8 — anything before this (a hostname or user change) can
+                # make a DHCP camera renew and move. Our own static ARP pin hides
+                # the move, so drop it, look for the MAC again, and rebuild the
+                # network step for where the camera really is now.
+                if pinned_mac and network_steps and not self.ping_camera(camera_ip, timeout_ms=1500) \
+                        and not (self.protocol.probe_unrestricted(camera_ip) or {}).get('model'):
+                    self.status_log(f"  {self._cam_tag(cam)} no longer answers at {camera_ip} — looking for MAC {pinned_mac}…")
+                    self.arp_unpin(camera_ip)
+                    _moved = None
+                    try:
+                        _moved = self._sweep_find_mac(pinned_mac, camera_ip,
+                                                      (selected_iface or {}).get('index') or self._get_interface_index(),
+                                                      exclude_ip=camera_ip)
+                    except Exception as _me:
+                        self.status_log(f"  [diag] re-find error: {_me!r}")
+                    if _moved:
+                        self.status_log(f"  ✓ Camera moved to {_moved} (DHCP renew) — continuing there")
+                        camera_ip = _moved
+                        cam['_program_ip'] = _moved
+                        try:
+                            self.arp_pin(_moved, pinned_mac)
+                        except Exception:
+                            pass
+                        network_steps = [(d, f) for (d, f) in
+                                         self.protocol.get_programming_steps(cam, password, options=opts)
+                                         if 'hostname' not in d.lower()
+                                         and any(kw in d.lower() for kw in network_keywords)]
+                    else:
+                        self.status_log(f"  ⚠ Couldn't find {pinned_mac} again — trying {camera_ip} anyway")
                 for desc, step_fn in network_steps:
                     if self.cancel_flag:
                         self.status_log("  ⚠ Cancelled mid-network-change — camera may be in partial state.")
@@ -19151,9 +19228,10 @@ https://buymeacoffee.com/thelostping""")
                 pass
         return out
 
-    def _sweep_find_mac(self, mac, hint_ip, iface_idx):
+    def _sweep_find_mac(self, mac, hint_ip, iface_idx, exclude_ip=None):
         """Where is this MAC now? Sweep the likely /24s (fills the ARP table)
-        and read the answer from it. Returns an IP or None."""
+        and read the answer from it. Returns an IP or None. exclude_ip skips a
+        stale address (e.g. our own old static pin) for the same MAC."""
         want = _normalize_mac(mac)
         if not want:
             return None
@@ -19166,6 +19244,8 @@ https://buymeacoffee.com/thelostping""")
                 continue
             for e in _arp_table():
                 ip = e.get('ip', '')
+                if ip == exclude_ip:
+                    continue
                 if _normalize_mac(e.get('mac')) == want and ip.startswith(sn + '.'):
                     return ip
         return None
