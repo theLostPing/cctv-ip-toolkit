@@ -78,7 +78,7 @@ except ImportError:
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-APP_VERSION = "5.3.4"
+APP_VERSION = "5.3.5"
 GITHUB_LATEST_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases/latest"
 GITHUB_ALL_RELEASES_API = "https://api.github.com/repos/theLostPing/cctv-ip-toolkit/releases?per_page=20"
 GITHUB_RELEASES_PAGE = "https://github.com/theLostPing/cctv-ip-toolkit/releases/latest"
@@ -362,6 +362,7 @@ DEFAULT_SETTINGS = {
         'sl_max_logins': '5',
         # v5.3.1 — DYMO label print server (Projects/dymo-label-server on Boss)
         'dymo_server': 'http://127.0.0.1:8099',
+        'dymo_auto_print': 'false',
     },
     'warnings': {
         'show_incomplete_camera_warning': 'true',
@@ -8137,6 +8138,11 @@ class CCTVToolkitApp:
                                command=self.show_lldp_discovery)
         tools_menu.add_command(label="Find Camera Anywhere…",
                                command=self.show_find_camera_anywhere)
+        tools_menu.add_separator()
+        tools_menu.add_checkbutton(label="Print a DYMO label as each camera finishes",
+                                   variable=self._dymo_auto_var_get())
+        tools_menu.add_command(label="Print DYMO labels for selected cameras…",
+                               command=self.print_dymo_labels_from_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Help", menu=help_menu)
@@ -8256,6 +8262,11 @@ class CCTVToolkitApp:
         tools_menu.add_separator()
         tools_menu.add_command(label="📊 Log & Results",
                                command=lambda: _select_tab(self.log_tab))
+        tools_menu.add_separator()
+        tools_menu.add_checkbutton(label="🏷 Print a DYMO label as each camera finishes",
+                                   variable=self._dymo_auto_var_get())
+        tools_menu.add_command(label="🏷 Print DYMO labels for selected cameras…",
+                               command=self.print_dymo_labels_from_menu)
         tools_mb.pack(side=tk.RIGHT, padx=0, pady=6)
         self._tools_mb = tools_mb
 
@@ -9018,6 +9029,10 @@ class CCTVToolkitApp:
         ttk.Label(body,
             text="Pick the operation. Each one runs against the camera list you loaded in Step 4. Configure passwords first if you need to (top button).",
             foreground='gray', font=('Helvetica', 9), wraplength=900, justify=tk.LEFT).pack(anchor='w', pady=(0, 10))
+        # v5.3.5 — auto-print a DYMO label per finished camera (also in Tools ▾,
+        # so it can be flipped mid-run).
+        ttk.Checkbutton(body, text="🏷  Print a DYMO label as each camera finishes  (#number / IP / model)",
+                        variable=self._dymo_auto_var_get()).pack(anchor='w', pady=(0, 8))
 
         # v5.0 b2 — full ops grid wired to the REAL wizard methods. Each
         # button now resolves to the proper handler (e.g. update_wizard
@@ -11841,6 +11856,83 @@ class CCTVToolkitApp:
         if not j.get('ok'):
             raise RuntimeError(j.get('error') or f"HTTP {r.status_code}")
 
+    def _dymo_auto_var_get(self):
+        """v5.3.5 — the one 'auto-print a label per camera' switch, shared by the
+        Operations step and both Tools menus. A plain bool mirrors it for the
+        run threads (Tk variables are not safe to read off the main thread)."""
+        v = getattr(self, '_dymo_auto_var', None)
+        if v is None:
+            on = (self.settings.get('general', 'dymo_auto_print') or '').strip().lower() == 'true'
+            v = self._dymo_auto_var = tk.BooleanVar(master=self.root, value=on)
+            self._dymo_auto_flag = on
+            def _changed(*_):
+                try:
+                    self._dymo_auto_flag = bool(v.get())
+                    self.settings.set('general', 'dymo_auto_print', 'true' if self._dymo_auto_flag else 'false')
+                    self.log("DYMO auto-print " + ("ON — a label prints as each camera finishes"
+                                                    if self._dymo_auto_flag else "OFF"))
+                except Exception:
+                    pass
+            v.trace_add('write', _changed)
+        return v
+
+    def _dymo_auto_enqueue(self, cam, ip, model):
+        if not getattr(self, '_dymo_auto_flag', False):
+            return
+        text = self._dymo_label_text({'number': cam.get('number'), 'ip': ip or cam.get('ip'),
+                                      'model': model or cam.get('model')}, 0)
+        import queue as _queue
+        if getattr(self, '_dymo_q', None) is None:
+            self._dymo_q = _queue.Queue()
+            threading.Thread(target=self._dymo_auto_worker, daemon=True).start()
+        self._dymo_q.put(text)
+
+    def _dymo_auto_worker(self):
+        """Prints queued auto labels one at a time. The first one of a run waits
+        for the operator's OK; a No turns auto-print off."""
+        while True:
+            text = self._dymo_q.get()
+            if not getattr(self, '_dymo_auto_flag', False):
+                continue
+            flat = text.replace('\n', ' / ')
+            try:
+                if not self._dymo_idle():
+                    self.log(f"DYMO auto-print: printer busy or unreachable — skipped {flat}")
+                    continue
+                self._dymo_print_one(text)
+                self.log(f"DYMO label printed: {flat}")
+            except Exception as e:
+                self.log(f"DYMO auto-print failed for {flat}: {e}")
+                continue
+            if not getattr(self, '_dymo_run_confirmed', False):
+                ans, ev = [None], threading.Event()
+                def ask():
+                    ans[0] = messagebox.askyesno(
+                        "DYMO labels",
+                        f"First label of this run printed ({flat}).\n\n"
+                        "Did it come out right? Keep printing a label as each camera finishes?")
+                    ev.set()
+                self.root.after(0, ask)
+                ev.wait()
+                if ans[0]:
+                    self._dymo_run_confirmed = True
+                else:
+                    self.root.after(0, lambda: self._dymo_auto_var_get().set(False))
+                    self._dymo_auto_flag = False
+
+    def print_dymo_labels_from_menu(self):
+        """Tools menu entry: print labels for the rows selected in the Camera List."""
+        try:
+            self.notebook.select(self.cameras_tab)
+        except Exception:
+            pass
+        if not self.camera_tree.selection():
+            messagebox.showinfo("DYMO labels",
+                "Select the cameras in the Camera List first (click, Ctrl-click or Shift-click), "
+                "then choose this again. You can also right-click the selected rows → Print DYMO label.")
+            return
+        self.print_dymo_labels_selected()
+
     def print_dymo_labels_selected(self):
         """Print one DYMO label per selected Camera List row: '#N / IP / model'.
         A batch starts with ONE label; the rest go only after the operator says
@@ -14325,6 +14417,15 @@ Email: axisprogrammer@thelostping.net
     # What's New (first launch of a new version)
     # ------------------------------------------------------------------
     WHATS_NEW = {
+        "5.3.5": (
+            "What's new in v5.3.5",
+            [
+                "\u2022 NEW: print a DYMO label as each camera finishes. Turn it on in Operations or in the Tools \u25be menu, even in the middle of a run.",
+                "\u2022 Each label shows the camera's number, IP and the model read from the camera itself.",
+                "\u2022 The first label of a run waits for your OK. Say No and auto-print turns off.",
+                "\u2022 Tools \u25be menu: Print DYMO labels for selected cameras.",
+            ],
+        ),
         "5.3.4": (
             "What's new in v5.3.4",
             [
@@ -16125,6 +16226,7 @@ https://buymeacoffee.com/thelostping""")
         self._brand_verdicts = {}  # fresh per run (see _wrong_brand)
         self._preflight_clean_cams = []
         self._wiz_last_model = ''  # v5.3.3 — banner model fallback (see _banner_cam_line)
+        self._dymo_run_confirmed = False  # v5.3.5 — first auto label of a run is checked by the operator
         self.cancel_flag = False
         self.enable_cancel(True)
         self.status_enable_cancel(True)
@@ -16481,6 +16583,11 @@ https://buymeacoffee.com/thelostping""")
                     # next PLUG IN line can show a model when the list has none.
                     if actual_model:
                         self._wiz_last_model = actual_model
+                    # v5.3.5 — auto DYMO label, from the model read off THIS camera.
+                    try:
+                        self._dymo_auto_enqueue(cam, static_ip, actual_model or expected_model or '')
+                    except Exception as _de:
+                        slog(f"  DYMO auto-print skipped: {_de}")
                     _num = str(cam.get('number') or '').strip()
                     _title = f'✓  #{_num}  {cam_name}  DONE' if _num else f'✓  {cam_name}  DONE'
                     _mdl = actual_model or expected_model or ''
